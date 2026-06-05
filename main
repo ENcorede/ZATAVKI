@@ -1,0 +1,624 @@
+import asyncio
+import logging
+import json
+import os
+import random
+import string
+from aiogram import Bot, Dispatcher, Router, F
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command
+
+# ================= НАСТРОЙКИ =================
+API_TOKEN = '7592475552:AAEzQO1UHvfX8u_mDttYferBfKzlphcEs6w'
+ADMIN_ID = 6977407005  # Ваш ID
+DATA_FILE = "bot_data.json"
+# =============================================
+
+# Инициализация бота и диспетчера
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher()
+router = Router()
+BOT_USERNAME = ""  # Определится автоматически при запуске
+
+# ================= ХРАНИЛИЩЕ ДАННЫХ =================
+
+def load_data():
+    if not os.path.exists(DATA_FILE):
+        return {"links": {}, "users": {}}
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"links": {}, "users": {}}
+
+def save_data(data):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+def generate_ref_code():
+    data = load_data()
+    while True:
+        # Генерируем случайный код из 6 символов
+        code = "ref_" + "".join(random.choices(string.ascii_letters + string.digits, k=6))
+        if code not in data["links"]:
+            return code
+
+# ================= СОСТОЯНИЯ FSM =================
+
+# Состояния для оформления заявки клиентом
+class OrderForm(StatesGroup):
+    design_type = State()       # Выбор типа дизайна
+    design_custom = State()     # Ввод своего типа дизайна
+    budget = State()            # Выбор бюджета
+    budget_custom = State()     # Ввод своего бюджета
+    timeframe = State()         # Выбор сроков
+    timeframe_custom = State()  # Ввод своих сроков
+    description = State()       # Ввод описания
+    contact = State()           # Ввод контакта
+    confirm = State()           # Подтверждение
+
+# Состояния для управления ссылками админом
+class AdminStates(StatesGroup):
+    create_link_owner = State()    # Ожидание имени владельца новой ссылки
+    edit_link_owner = State()      # Ожидание нового имени владельца
+
+# ================= КЛАВИАТУРЫ =================
+
+def get_main_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👤 Оформить заявку", callback_data="start_order")]
+    ])
+
+def get_design_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📱 Мобильное приложение", callback_data="dtype_app")],
+        [InlineKeyboardButton(text="✈️ Telegram Mini App", callback_data="dtype_tma")],
+        [InlineKeyboardButton(text="🗯️ Свое", callback_data="dtype_custom")]
+    ])
+
+def get_budget_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="♾️ Свободный", callback_data="budget_free")],
+        [InlineKeyboardButton(text="💰 Свое число", callback_data="budget_custom")]
+    ])
+
+def get_timeframe_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Срочное выполнение", callback_data="time_urgent")],
+        [InlineKeyboardButton(text="🗓️ Любое время", callback_data="time_any")],
+        [InlineKeyboardButton(text="📄 Свое (в днях)", callback_data="time_custom")]
+    ])
+
+def get_confirm_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Отправить заявку", callback_data="confirm_yes")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="confirm_no")]
+    ])
+
+def get_admin_kb(user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🤝 Скоро свяжусь с вами", callback_data=f"admin_soon_{user_id}")],
+        [InlineKeyboardButton(text="😭 Немного отложим", callback_data=f"admin_later_{user_id}")],
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"admin_reject_{user_id}")]
+    ])
+
+def get_delay_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Как можно скорее", callback_data="delay_soon")],
+        [InlineKeyboardButton(text="Через 1 день", callback_data="delay_1")],
+        [InlineKeyboardButton(text="2", callback_data="delay_2"), InlineKeyboardButton(text="3", callback_data="delay_3")],
+        [InlineKeyboardButton(text="4", callback_data="delay_4"), InlineKeyboardButton(text="5", callback_data="delay_5")],
+        [InlineKeyboardButton(text="Я оставлю заявку когда будет нужно", callback_data="delay_never")]
+    ])
+
+# Клавиатура админ-панели управления рефералами
+def get_admin_panel_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Список ссылок", callback_data="adm_list_links")],
+        [InlineKeyboardButton(text="➕ Создать ссылку", callback_data="adm_create_link")],
+        [InlineKeyboardButton(text="🔄 Изменить владельца", callback_data="adm_edit_select")],
+        [InlineKeyboardButton(text="❌ Удалить ссылку", callback_data="adm_delete_select")],
+        [InlineKeyboardButton(text="🚪 Закрыть меню", callback_data="adm_close")]
+    ])
+
+# ================= ХЭНДЛЕРЫ КЛИЕНТА =================
+
+# Команда /start (поддерживает реферальные аргументы)
+@router.message(Command("start"))
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    
+    # Обработка реферального кода
+    args = message.text.split()
+    if len(args) > 1:
+        ref_code = args[1]
+        data = load_data()
+        if ref_code in data["links"]:
+            # Привязываем/перепривязываем пользователя к реферальной ссылке
+            data["users"][str(message.from_user.id)] = ref_code
+            save_data(data)
+            owner = data["links"][ref_code]["owner"]
+            # Уведомляем пользователя (можно убрать, если хотите бесшумно)
+            await message.answer(f"🔗 Вы перешли по приглашению от: <b>{owner}</b>", parse_mode="HTML")
+
+    text = "🤝 Приветствем вас в боте!\n\n📝 Здесь вы можете оставить свою заявку на счёт дизайна"
+    msg = await message.answer(text, reply_markup=get_main_menu_kb())
+    await state.update_data(bot_msg_id=msg.message_id)
+
+# Нажатие на "Оформить заявку"
+@router.callback_query(F.data == "start_order")
+async def start_order(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(OrderForm.design_type)
+    await callback.message.edit_text("Какой вам нужен дизайн?", reply_markup=get_design_kb())
+    await callback.answer()
+
+# Выбор типа дизайна (кнопки)
+@router.callback_query(OrderForm.design_type)
+async def process_design_type(callback: CallbackQuery, state: FSMContext):
+    if callback.data == "dtype_custom":
+        await state.set_state(OrderForm.design_custom)
+        await callback.message.edit_text("Напишите свой вариант дизайна в чат:")
+    else:
+        design = "📱 Мобильное приложение" if callback.data == "dtype_app" else "✈️ Telegram Mini App"
+        await state.update_data(design=design)
+        await state.set_state(OrderForm.budget)
+        await callback.message.edit_text("Какой у вас бюджет на этот проект?", reply_markup=get_budget_kb())
+    await callback.answer()
+
+# Ввод своего типа дизайна (текст)
+@router.message(OrderForm.design_custom)
+async def process_design_custom(message: Message, state: FSMContext):
+    await message.delete() 
+    await state.update_data(design=message.text)
+    
+    data = await state.get_data()
+    await state.set_state(OrderForm.budget)
+    await bot.edit_message_text("Какой у вас бюджет на этот проект?", 
+                                chat_id=message.chat.id, 
+                                message_id=data['bot_msg_id'], 
+                                reply_markup=get_budget_kb())
+
+# Выбор бюджета (кнопки)
+@router.callback_query(OrderForm.budget)
+async def process_budget(callback: CallbackQuery, state: FSMContext):
+    if callback.data == "budget_custom":
+        await state.set_state(OrderForm.budget_custom)
+        await callback.message.edit_text("Напишите желаемый бюджет в чат (число или диапазон):")
+    else:
+        await state.update_data(budget="Свободный")
+        await state.set_state(OrderForm.timeframe)
+        await callback.message.edit_text("Время в днях за какое нужно выполнить работу:", reply_markup=get_timeframe_kb())
+    await callback.answer()
+
+# Ввод своего бюджета (текст)
+@router.message(OrderForm.budget_custom)
+async def process_budget_custom(message: Message, state: FSMContext):
+    await message.delete()
+    await state.update_data(budget=message.text)
+    
+    data = await state.get_data()
+    await state.set_state(OrderForm.timeframe)
+    await bot.edit_message_text("Время в днях за какое нужно выполнить работу:", 
+                                chat_id=message.chat.id, 
+                                message_id=data['bot_msg_id'], 
+                                reply_markup=get_timeframe_kb())
+
+# Выбор сроков (кнопки)
+@router.callback_query(OrderForm.timeframe)
+async def process_timeframe(callback: CallbackQuery, state: FSMContext):
+    if callback.data == "time_custom":
+        await state.set_state(OrderForm.timeframe_custom)
+        await callback.message.edit_text("Напишите свои сроки в чат (в днях):")
+    else:
+        timeframe = "📢 Срочное выполнение" if callback.data == "time_urgent" else "🗓️ Любое время"
+        await state.update_data(timeframe=timeframe)
+        await state.set_state(OrderForm.description)
+        await callback.message.edit_text("Краткое описание что нужно.\n\nНапишите описание в чат:")
+    await callback.answer()
+
+# Ввод своих сроков (текст)
+@router.message(OrderForm.timeframe_custom)
+async def process_timeframe_custom(message: Message, state: FSMContext):
+    await message.delete()
+    await state.update_data(timeframe=message.text)
+    
+    data = await state.get_data()
+    await state.set_state(OrderForm.description)
+    await bot.edit_message_text("Краткое описание что нужно.\n\nНапишите описание в чат:", 
+                                chat_id=message.chat.id, 
+                                message_id=data['bot_msg_id'])
+
+# Ввод описания (текст)
+@router.message(OrderForm.description)
+async def process_description(message: Message, state: FSMContext):
+    await message.delete()
+    await state.update_data(description=message.text)
+    
+    data = await state.get_data()
+    await state.set_state(OrderForm.contact)
+    await bot.edit_message_text("Где можно связаться. Юзернейм телеграмма.\n\nНапишите юзернейм в чат (например: @username):", 
+                                chat_id=message.chat.id, 
+                                message_id=data['bot_msg_id'])
+
+# Ввод контакта и подтверждение
+@router.message(OrderForm.contact)
+async def process_contact(message: Message, state: FSMContext):
+    await message.delete()
+    await state.update_data(contact=message.text)
+    
+    data = await state.get_data()
+    
+    text = (
+        "📋 <b>Перепроверьте ваши данные:</b>\n\n"
+        f"<b>Дизайн:</b> {data['design']}\n"
+        f"<b>Бюджет:</b> {data['budget']}\n"
+        f"<b>Сроки:</b> {data['timeframe']}\n"
+        f"<b>Описание:</b> {data['description']}\n"
+        f"<b>Связь:</b> {data['contact']}\n\n"
+        "Всё верно?"
+    )
+    
+    await state.set_state(OrderForm.confirm)
+    await bot.edit_message_text(text, 
+                                chat_id=message.chat.id, 
+                                message_id=data['bot_msg_id'], 
+                                reply_markup=get_confirm_kb(),
+                                parse_mode="HTML")
+
+# Отмена заявки
+@router.callback_query(F.data == "confirm_no", OrderForm.confirm)
+async def cancel_order(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text = "🤝 Приветствем вас в боте!\n\n📝 Здесь вы можете оставить свою заявку на счёт дизайна\n\n<i>(Заявка отменена)</i>"
+    await callback.message.edit_text(text, reply_markup=get_main_menu_kb(), parse_mode="HTML")
+    await callback.answer("Заявка отменена")
+
+# Отправка заявки
+@router.callback_query(F.data == "confirm_yes", OrderForm.confirm)
+async def send_order(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    user = callback.from_user
+    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+    
+    # Определяем, от кого пришел человек
+    db = load_data()
+    ref_code = db["users"].get(str(user.id))
+    if ref_code and ref_code in db["links"]:
+        owner_name = db["links"][ref_code]["owner"]
+        referer_info = f"<b>{owner_name}</b> (код: <code>{ref_code}</code>)"
+    else:
+        referer_info = "<i>Прямой переход (без приглашения)</i>"
+        
+    admin_text = (
+        "🚨 <b>Новая заявка!</b>\n\n"
+        f"<b>От кого:</b> {username} (ID: <code>{user.id}</code>)\n"
+        f"<b>Приглашен партнером:</b> {referer_info}\n"
+        f"<b>Дизайн:</b> {data['design']}\n"
+        f"<b>Бюджет:</b> {data['budget']}\n"
+        f"<b>Сроки:</b> {data['timeframe']}\n"
+        f"<b>Описание:</b> {data['description']}\n"
+        f"<b>Связь:</b> {data['contact']}"
+    )
+    
+    try:
+        await bot.send_message(ADMIN_ID, admin_text, reply_markup=get_admin_kb(user.id), parse_mode="HTML")
+        await callback.message.edit_text("✅ Ваша заявка успешно отправлена! Ожидайте обратной связи.")
+    except Exception as e:
+        await callback.message.edit_text(f"❌ Произошла ошибка при отправке: {e}")
+    
+    await state.clear()
+    await callback.answer()
+
+
+# ================= ХЭНДЛЕРЫ АДМИНА (ЗАЯВКИ) =================
+
+@router.callback_query(F.data.startswith("admin_soon_"))
+async def admin_soon(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("У вас нет доступа!", show_alert=True)
+        
+    user_id = int(callback.data.split("_")[2])
+    try:
+        await bot.send_message(user_id, "✅ Ваша заявка рассмотрена! Мы скоро свяжемся с вами для обсуждения деталей.")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.reply("Вы ответили: <b>Скоро свяжусь</b>", parse_mode="HTML")
+        await callback.answer("Пользователь уведомлен")
+    except Exception as e:
+        await callback.answer(f"Не удалось отправить: {e}", show_alert=True)
+
+@router.callback_query(F.data.startswith("admin_later_"))
+async def admin_later(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("У вас нет доступа!", show_alert=True)
+        
+    user_id = int(callback.data.split("_")[2])
+    client_text = (
+        "К сожалению, сейчас мы очень загружены другими проектами 😭\n\n"
+        "Но мы с радостью возьмёмся за ваш заказ чуть позже!\n"
+        "Выберите, через сколько дней нам с вами связаться?"
+    )
+    try:
+        await bot.send_message(user_id, client_text, reply_markup=get_delay_kb())
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.reply("Вы ответили: <b>Отложим</b>. Ждем ответа от пользователя.", parse_mode="HTML")
+        await callback.answer("Запрос отправлен")
+    except Exception as e:
+        await callback.answer(f"Не удалось отправить: {e}", show_alert=True)
+
+@router.callback_query(F.data.startswith("admin_reject_"))
+async def admin_reject(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("У вас нет доступа!", show_alert=True)
+        
+    user_id = int(callback.data.split("_")[2])
+    client_text = (
+        "❌ <b>Ваша заявка была отклонена.</b>\n\n"
+        "Возможно, она заполнена некорректно, не имеет смысла или не содержит нужных деталей.\n"
+        "Вы можете попробовать оставить новую заявку с более подробным описанием."
+    )
+    try:
+        await bot.send_message(user_id, client_text, parse_mode="HTML")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.reply("Вы <b>отклонили</b> заявку.", parse_mode="HTML")
+        await callback.answer("Заявка отклонена, пользователь уведомлен")
+    except Exception as e:
+        await callback.answer(f"Не удалось уведомить пользователя: {e}", show_alert=True)
+
+
+# ================= ВЫБОР ОТЛОЖЕННОГО ВРЕМЕНИ КЛИЕНТОМ =================
+
+@router.callback_query(F.data.startswith("delay_"))
+async def client_delay_choice(callback: CallbackQuery):
+    choice = callback.data.split("_")[1]
+    
+    dict_choices = {
+        "soon": "Как можно скорее",
+        "1": "Через 1 день",
+        "2": "Через 2 дня",
+        "3": "Через 3 дня",
+        "4": "Через 4 дня",
+        "5": "Через 5 дней",
+        "never": "Клиент оставит заявку, когда будет нужно"
+    }
+    
+    selected_text = dict_choices.get(choice, choice)
+    user = callback.from_user
+    username = f"@{user.username}" if user.username else f"ID: {user.id}"
+    
+    if choice == "never":
+        await callback.message.edit_text("Хорошо! Ждём вас снова, когда будете готовы оставить заявку.")
+    else:
+        await callback.message.edit_text(f"Отлично! Мы записали, что свяжемся с вами: <b>{selected_text}</b>", parse_mode="HTML")
+    
+    admin_notify = f"🔔 Пользователь {username} выбрал время для связи:\n<b>{selected_text}</b>"
+    await bot.send_message(ADMIN_ID, admin_notify, parse_mode="HTML")
+    await callback.answer()
+
+
+# ================= ПАНЕЛЬ УПРАВЛЕНИЯ ССЫЛКАМИ (АДМИН) =================
+
+@router.message(Command("admin"))
+async def cmd_admin_panel(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    msg = await message.answer("🛠️ <b>Панель управления пригласительными ссылками:</b>", 
+                               reply_markup=get_admin_panel_kb(), parse_mode="HTML")
+    await state.update_data(admin_msg_id=msg.message_id)
+
+# Закрытие меню админа
+@router.callback_query(F.data == "adm_close")
+async def adm_close(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+    await callback.message.delete()
+    await state.clear()
+    await callback.answer()
+
+# Возврат в главное меню админа
+@router.callback_query(F.data == "adm_back")
+async def adm_back(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+    await state.clear()
+    await callback.message.edit_text("🛠️ <b>Панель управления пригласительными ссылками:</b>", 
+                                     reply_markup=get_admin_panel_kb(), parse_mode="HTML")
+    await state.update_data(admin_msg_id=callback.message.message_id)
+    await callback.answer()
+
+# 1. Список ссылок
+@router.callback_query(F.data == "adm_list_links")
+async def adm_list_links(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+    
+    data = load_data()
+    links = data.get("links", {})
+    
+    if not links:
+        text = "📭 У вас пока нет созданных пригласительных ссылок."
+    else:
+        text = "📋 <b>Список активных пригласительных ссылок:</b>\n\n"
+        for code, info in links.items():
+            link = f"https://t.me/{BOT_USERNAME}?start={code}"
+            text += f"👤 <b>Владелец:</b> {info['owner']}\n🔑 <b>Код:</b> <code>{code}</code>\n🔗 Ссылка: {link}\n\n"
+            
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")]
+    ])
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    await callback.answer()
+
+# 2. Начать создание ссылки
+@router.callback_query(F.data == "adm_create_link")
+async def adm_create_link_start(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+    
+    await state.set_state(AdminStates.create_link_owner)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="adm_back")]
+    ])
+    await callback.message.edit_text("✍️ Введите имя или Telegram юзернейм, за кем закрепить ссылку (например: @ivanov или 'Менеджер Александр'):", reply_markup=kb)
+    await callback.answer()
+
+# Завершение создания ссылки (принятие имени владельца)
+@router.message(AdminStates.create_link_owner)
+async def adm_create_link_finish(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+         return
+    await message.delete()  # Сразу удаляем сообщение админа
+    
+    owner_name = message.text
+    new_code = generate_ref_code()
+    
+    data = load_data()
+    data["links"][new_code] = {"owner": owner_name}
+    save_data(data)
+    
+    state_data = await state.get_data()
+    admin_msg_id = state_data.get("admin_msg_id")
+    
+    link = f"https://t.me/{BOT_USERNAME}?start={new_code}"
+    text = (
+        "✅ <b>Ссылка успешно создана!</b>\n\n"
+        f"👤 <b>Владелец:</b> {owner_name}\n"
+        f"🔑 <b>Код:</b> <code>{new_code}</code>\n"
+        f"🔗 <b>Ссылка:</b> {link}"
+    )
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")]
+    ])
+    
+    await bot.edit_message_text(text, chat_id=message.chat.id, message_id=admin_msg_id, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    await state.clear()
+
+# 3. Выбор ссылки для изменения владельца
+@router.callback_query(F.data == "adm_edit_select")
+async def adm_edit_select(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+    
+    data = load_data()
+    links = data.get("links", {})
+    
+    if not links:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")]])
+        return await callback.message.edit_text("📭 Нет ссылок для редактирования.", reply_markup=kb)
+        
+    buttons = []
+    for code, info in links.items():
+        buttons.append([InlineKeyboardButton(text=f"{info['owner']} ({code})", callback_data=f"adm_edit_code_{code}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")])
+    
+    await callback.message.edit_text("✏️ Выберите ссылку, владельца которой хотите изменить:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+# Ожидание нового имени владельца
+@router.callback_query(F.data.startswith("adm_edit_code_"))
+async def adm_edit_owner_start(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+         
+    code = callback.data.split("_")[3]
+    await state.set_state(AdminStates.edit_link_owner)
+    await state.update_data(target_code=code, admin_msg_id=callback.message.message_id)
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="adm_back")]
+    ])
+    await callback.message.edit_text(f"✍️ Введите новое имя/юзернейм для ссылки <code>{code}</code>:", reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+# Сохранение нового владельца ссылки
+@router.message(AdminStates.edit_link_owner)
+async def adm_edit_owner_finish(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+         return
+    await message.delete()
+    
+    new_owner = message.text
+    state_data = await state.get_data()
+    code = state_data.get("target_code")
+    admin_msg_id = state_data.get("admin_msg_id")
+    
+    data = load_data()
+    if code in data["links"]:
+        data["links"][code]["owner"] = new_owner
+        save_data(data)
+        text = f"✅ Владелец ссылки <code>{code}</code> успешно изменен на <b>{new_owner}</b>!"
+    else:
+        text = "❌ Ошибка: ссылка не найдена."
+        
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")]
+    ])
+    await bot.edit_message_text(text, chat_id=message.chat.id, message_id=admin_msg_id, reply_markup=kb, parse_mode="HTML")
+    await state.clear()
+
+# 4. Выбор ссылки для удаления
+@router.callback_query(F.data == "adm_delete_select")
+async def adm_delete_select(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+         
+    data = load_data()
+    links = data.get("links", {})
+    
+    if not links:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")]])
+        return await callback.message.edit_text("📭 Нет ссылок для удаления.", reply_markup=kb)
+        
+    buttons = []
+    for code, info in links.items():
+        buttons.append([InlineKeyboardButton(text=f"🗑️ {info['owner']} ({code})", callback_data=f"adm_del_code_{code}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")])
+    
+    await callback.message.edit_text("🗑️ Выберите ссылку, которую хотите удалить:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.answer()
+
+# Процесс удаления ссылки
+@router.callback_query(F.data.startswith("adm_del_code_"))
+async def adm_delete_confirm(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+         return await callback.answer()
+         
+    code = callback.data.split("_")[3]
+    data = load_data()
+    
+    if code in data["links"]:
+        owner = data["links"][code]["owner"]
+        del data["links"][code]
+        save_data(data)
+        text = f"🗑️ Ссылка с кодом <code>{code}</code> (Владелец: <b>{owner}</b>) была удалена!"
+    else:
+        text = "❌ Ошибка: ссылка не найдена."
+        
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_back")]
+    ])
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+# ================= ЗАПУСК БОТА =================
+async def main():
+    global BOT_USERNAME
+    dp.include_router(router)
+    
+    # Получаем юзернейм бота, чтобы динамически генерировать реферальные ссылки
+    bot_info = await bot.get_me()
+    BOT_USERNAME = bot_info.username
+    print(f"Юзернейм бота: @{BOT_USERNAME}")
+    
+    await bot.delete_webhook(drop_pending_updates=True)
+    print("Бот успешно запущен!")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
